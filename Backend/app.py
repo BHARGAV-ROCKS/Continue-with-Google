@@ -126,57 +126,84 @@ def verify_admin_totp():
 # ------------------ USER-SPECIFIC TOTP (no admin) ------------------
 @app.route('/user/totp/status', methods=['GET'])
 def user_totp_status():
-    email = request.args.get('email', '').strip()
-    if not email:
-        return jsonify({"error": "email required"}), 400
-    cfg = mongo.db.user_totp.find_one({"email": email})
+    email = (request.args.get('email') or '').strip()
+    if email:
+        cfg = mongo.db.user_totp.find_one({"email": email})
+        return jsonify({"has_totp": bool(cfg and cfg.get("secret"))})
+    # Global (no email)
+    cfg = mongo.db.app_totp.find_one({"key": "global"})
     return jsonify({"has_totp": bool(cfg and cfg.get("secret"))})
 
 
 @app.route('/user/totp/setup', methods=['GET', 'POST'])
 def user_totp_setup():
     if request.method == 'GET':
-        email = str(request.args.get('email', '')).strip()
+        email = str((request.args.get('email') or '').strip())
+        name = str((request.args.get('name') or '').strip())
     else:
         data = request.get_json(silent=True) or {}
-        email = str(data.get('email', '')).strip()
-    if not email:
-        return jsonify({"error": "email required"}), 400
+        email = str((data.get('email') or '').strip())
+        name = str((data.get('name') or '').strip())
 
-    cfg = mongo.db.user_totp.find_one({"email": email})
-    if cfg and cfg.get("secret"):
-        secret = cfg["secret"]
-    else:
-        secret = pyotp.random_base32()
+    if email:
+        # Per-user secret with stored display name
+        cfg = mongo.db.user_totp.find_one({"email": email})
+        if cfg and cfg.get("secret"):
+            secret = cfg["secret"]
+        else:
+            secret = pyotp.random_base32()
         mongo.db.user_totp.update_one(
             {"email": email},
-            {"$set": {"email": email, "secret": secret, "created_at": datetime.utcnow()}},
+            {"$set": {"email": email, "name": name or cfg.get('name') if cfg else name, "secret": secret, "updated_at": datetime.utcnow(), "created_at": cfg.get('created_at') if cfg else datetime.utcnow()}},
             upsert=True,
         )
-
-    otp_uri = pyotp.totp.TOTP(secret).provisioning_uri(name=email, issuer_name=TOTP_ISSUER)
-    return jsonify({"email": email, "otpauth_uri": otp_uri})
+        otp_uri = pyotp.totp.TOTP(secret).provisioning_uri(name=email, issuer_name=TOTP_ISSUER)
+        return jsonify({"email": email, "otpauth_uri": otp_uri})
+    else:
+        # Global secret (no email path)
+        cfg = mongo.db.app_totp.find_one({"key": "global"})
+        if cfg and cfg.get("secret"):
+            secret = cfg["secret"]
+        else:
+            secret = pyotp.random_base32()
+            mongo.db.app_totp.update_one(
+                {"key": "global"},
+                {"$set": {"key": "global", "secret": secret, "created_at": datetime.utcnow()}},
+                upsert=True,
+            )
+        # Use a display label for global TOTP
+        label = os.getenv("TOTP_LABEL", "OfficeApp")
+        otp_uri = pyotp.totp.TOTP(secret).provisioning_uri(name=label, issuer_name=TOTP_ISSUER)
+        return jsonify({"otpauth_uri": otp_uri})
 
 
 @app.route('/auth/user-totp/verify', methods=['POST'])
 def user_totp_verify():
     data = request.get_json(silent=True) or {}
-    email = str(data.get('email', '')).strip()
+    email = str((data.get('email') or '').strip())
     code = str(data.get('code', '')).strip()
-    if not email or not code:
-        return jsonify({"error": "email and code required"}), 400
+    if not code:
+        return jsonify({"error": "code required"}), 400
 
-    cfg = mongo.db.user_totp.find_one({"email": email})
-    if not cfg or not cfg.get("secret"):
-        return jsonify({"error": "TOTP not set up"}), 400
+    profile = None
+    if email:
+        cfg = mongo.db.user_totp.find_one({"email": email})
+        if not cfg or not cfg.get("secret"):
+            return jsonify({"error": "TOTP not set up"}), 400
+        secret = cfg["secret"]
+        profile = {"name": cfg.get("name") or email, "email": email}
+    else:
+        cfg = mongo.db.app_totp.find_one({"key": "global"})
+        if not cfg or not cfg.get("secret"):
+            return jsonify({"error": "TOTP not set up"}), 400
+        secret = cfg["secret"]
 
-    secret = cfg["secret"]
     totp = pyotp.TOTP(secret)
     success = bool(totp.verify(code, valid_window=1))
 
     try:
         mongo.db.auth_attempts.insert_one({
-            "user_email": email,
+            "user_email": email or "GLOBAL",
             "method": "user_totp",
             "success": success,
             "ip_address": request.headers.get("X-Forwarded-For", request.remote_addr),
@@ -186,7 +213,10 @@ def user_totp_verify():
         pass
 
     if success:
-        return jsonify({"ok": True}), 200
+        resp = {"ok": True}
+        if profile:
+            resp["profile"] = profile
+        return jsonify(resp), 200
     return jsonify({"ok": False, "error": "Invalid code"}), 401
 
 if __name__ == '__main__':
